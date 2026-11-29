@@ -1,0 +1,516 @@
+import AVFoundation
+import MediaPlayer
+import UIKit
+
+enum RepeatMode: String {
+    case off, all, one
+}
+
+/// Playback on the phone: AVAudioEngine → parametric EQ (headphone
+/// correction from AutoEQ + the PC's own settings) → output.
+/// Tracks follow each other without a gap (the next file is scheduled
+/// right behind the current one), the lock screen and headphone buttons work.
+@MainActor
+final class Player: ObservableObject {
+    static let shared = Player()
+
+    @Published private(set) var queue: [Track] = []
+    @Published private(set) var index = 0
+    @Published private(set) var playing = false
+    @Published private(set) var buffering = false
+    @Published private(set) var position: Double = 0
+    @Published private(set) var shuffle = false
+    @Published var repeatMode: RepeatMode = .off
+    @Published private(set) var context: String?
+    /// What iOS calls the current output ("AirPods Pro", "Динамик iPhone")
+    @Published private(set) var output = ""
+    /// AutoEQ model applied for it (nil: no correction)
+    @Published private(set) var correction: String?
+    @Published var eqOn: Bool = UserDefaults.standard.object(forKey: "eqOn") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(eqOn, forKey: "eqOn"); applyEq() }
+    }
+    @Published var error: String?
+
+    var current: Track? { queue.indices.contains(index) ? queue[index] : nil }
+    var duration: Double { current?.duration ?? 0 }
+
+    private let engine = AVAudioEngine()
+    private let node = AVAudioPlayerNode()
+    private let eq = AVAudioUnitEQ(numberOfBands: 32)
+    private var format: AVAudioFormat?
+    private var ordered: [Track] = []   // queue before shuffling
+
+    /// What is scheduled on the node, in node time.
+    private struct Item {
+        let track: Track
+        let file: AVAudioFile
+        let startFrame: AVAudioFramePosition   // where in the file playback began
+        let nodeStart: AVAudioFramePosition    // node sample time of that moment
+        let frames: AVAudioFramePosition
+    }
+    private var items: [Item] = []
+    private var gen = 0
+    private var eqOut: EqOut?
+    private var tick: Timer?
+    private var wantPlay = false
+
+    init() {
+        engine.attach(node)
+        engine.attach(eq)
+        engine.connect(node, to: eq, format: nil)
+        engine.connect(eq, to: engine.mainMixerNode, format: nil)
+        for b in eq.bands { b.bypass = true }
+        setupSession()
+        setupRemote()
+        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.engineReset() }
+        }
+        tick = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.updatePosition() }
+        }
+        routeChanged(initial: true)
+    }
+
+    // MARK: - queue control
+
+    func play(_ tracks: [Track], at i: Int = 0, context: String? = nil, shuffled: Bool = false) {
+        guard !tracks.isEmpty else { return }
+        ordered = tracks
+        self.context = context
+        var q = tracks
+        var first = min(max(i, 0), tracks.count - 1)
+        if shuffled {
+            q = shuffledStart(tracks, at: i == 0 ? nil : first)
+            first = 0
+        }
+        shuffle = shuffled
+        queue = q
+        index = first
+        wantPlay = true
+        start(at: 0)
+    }
+
+    private func shuffledStart(_ tracks: [Track], at i: Int?) -> [Track] {
+        var rest = tracks
+        var head: [Track] = []
+        if let i, rest.indices.contains(i) { head = [rest.remove(at: i)] }
+        return head + rest.shuffled()
+    }
+
+    func toggleShuffle() {
+        guard let cur = current else { shuffle.toggle(); return }
+        shuffle.toggle()
+        let before = Array(queue[(index + 1)...])
+        if shuffle {
+            queue = Array(queue[...index]) + before.shuffled()
+        } else {
+            // back to the original order, continuing after the current track
+            if let pos = ordered.firstIndex(of: cur) {
+                queue = ordered
+                index = pos
+            } else {
+                queue = [cur] + ordered
+                index = 0
+            }
+        }
+        rescheduleNext()
+    }
+
+    func cycleRepeat() {
+        repeatMode = repeatMode == .off ? .all : repeatMode == .all ? .one : .off
+        rescheduleNext()
+    }
+
+    func playNext(_ t: Track) {
+        guard !queue.isEmpty else { play([t]); return }
+        queue.insert(t, at: index + 1)
+        rescheduleNext()
+    }
+
+    func addToQueue(_ t: Track) {
+        guard !queue.isEmpty else { play([t]); return }
+        queue.append(t)
+        if items.count < 2 { rescheduleNext() }
+    }
+
+    func jump(to i: Int) {
+        guard queue.indices.contains(i) else { return }
+        index = i
+        wantPlay = true
+        start(at: 0)
+    }
+
+    func remove(at i: Int) {
+        guard queue.indices.contains(i), i != index else { return }
+        queue.remove(at: i)
+        if i < index { index -= 1 }
+        rescheduleNext()
+    }
+
+    func toggle() { playing ? pause() : resume() }
+
+    func pause() {
+        wantPlay = false
+        node.pause()
+        playing = false
+        updateNowPlaying()
+    }
+
+    func resume() {
+        guard current != nil else { return }
+        wantPlay = true
+        if items.isEmpty {
+            start(at: position)
+            return
+        }
+        activate()
+        if !engine.isRunning { try? engine.start() }
+        node.play()
+        playing = true
+        updateNowPlaying()
+    }
+
+    func next() {
+        guard !queue.isEmpty else { return }
+        if index + 1 < queue.count {
+            index += 1
+        } else if repeatMode != .off {
+            index = 0
+        } else {
+            return
+        }
+        start(at: 0)
+    }
+
+    func previous() {
+        if position > 3 || index == 0 {
+            seek(to: 0)
+            return
+        }
+        index -= 1
+        start(at: 0)
+    }
+
+    func seek(to t: Double) {
+        position = max(0, min(t, max(duration - 0.5, 0)))
+        start(at: position)
+    }
+
+    // MARK: - scheduling
+
+    private func nextIndex(after i: Int) -> Int? {
+        if repeatMode == .one { return i }
+        if i + 1 < queue.count { return i + 1 }
+        return repeatMode == .all && !queue.isEmpty ? 0 : nil
+    }
+
+    /// Start the current track from `t` seconds (downloads it first if needed).
+    private func start(at t: Double) {
+        gen += 1
+        let g = gen
+        node.stop()
+        items = []
+        position = t
+        guard let tr = current else { playing = false; return }
+        buffering = true
+        updateNowPlaying()
+        Task {
+            do {
+                let url = try await AudioCache.shared.file(for: tr.id)
+                guard g == gen else { return }
+                let f = try AVAudioFile(forReading: url)
+                try configure(for: f.processingFormat)
+                let rate = f.processingFormat.sampleRate
+                let startFrame = min(AVAudioFramePosition(t * rate), max(f.length - 1, 0))
+                let frames = f.length - startFrame
+                schedule(Item(track: tr, file: f, startFrame: startFrame, nodeStart: 0, frames: frames), gen: g)
+                applyGain()
+                buffering = false
+                if wantPlay {
+                    activate()
+                    if !engine.isRunning { try engine.start() }
+                    node.play()
+                    playing = true
+                } else {
+                    playing = false
+                }
+                updateNowPlaying()
+                scheduleFollowing()
+                prefetch()
+            } catch {
+                guard g == gen else { return }
+                buffering = false
+                self.error = "Не играет «\(tr.title)»: \(error.localizedDescription)"
+                // skip what can't be played, but don't spin through a dead queue
+                if let e = error as? ApiError, case .offline = e { playing = false; return }
+                if let n = nextIndex(after: index), n != index { index = n; start(at: 0) } else { playing = false }
+            }
+        }
+    }
+
+    private func schedule(_ it: Item, gen g: Int) {
+        items.append(it)
+        let id = it.track.id
+        node.scheduleSegment(it.file, startingFrame: it.startFrame, frameCount: AVAudioFrameCount(it.frames), at: nil,
+                             completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            Task { @MainActor in self?.finished(id: id, gen: g) }
+        }
+    }
+
+    /// Put the next track right behind the current one (gapless), if its file is here.
+    private func scheduleFollowing() {
+        guard items.count == 1, let cur = items.first, let n = nextIndex(after: index), queue.indices.contains(n) else { return }
+        let tr = queue[n]
+        let g = gen
+        Task {
+            guard let url = try? await AudioCache.shared.file(for: tr.id), g == gen, items.count == 1,
+                  items.first?.track.id == cur.track.id, let f = try? AVAudioFile(forReading: url) else { return }
+            // a different sample rate needs the chain rebuilt: that track starts on its own
+            guard f.processingFormat == format else { return }
+            schedule(Item(track: tr, file: f, startFrame: 0, nodeStart: cur.nodeStart + cur.frames, frames: f.length), gen: g)
+        }
+    }
+
+    /// The queue changed around the current track: re-plan what plays next.
+    private func rescheduleNext() {
+        guard items.count > 1, let n = nextIndex(after: index), queue.indices.contains(n), items[1].track.id == queue[n].id else {
+            if items.count > 1 { start(at: position) }
+            else { scheduleFollowing() }
+            return
+        }
+    }
+
+    private func finished(id: Int64, gen g: Int) {
+        guard g == gen, let first = items.first, first.track.id == id else { return }
+        items.removeFirst()
+        if let it = items.first {
+            // the next track is already playing (gapless)
+            if let n = nextIndex(after: index) { index = n }
+            if queue.indices.contains(index), queue[index].id != it.track.id,
+               let k = queue.firstIndex(where: { $0.id == it.track.id }) { index = k }
+            applyGain()
+            updateNowPlaying()
+            scheduleFollowing()
+            prefetch()
+            return
+        }
+        if let n = nextIndex(after: index) {
+            index = n
+            start(at: 0)
+        } else {
+            // end of the queue
+            playing = false
+            wantPlay = false
+            position = 0
+            index = 0
+            items = []
+            updateNowPlaying()
+        }
+    }
+
+    private func prefetch() {
+        var ids: [Int64] = []
+        var i = index
+        for _ in 0..<3 {
+            guard let n = nextIndex(after: i), n != i else { break }
+            ids.append(queue[n].id)
+            i = n
+        }
+        Task { await AudioCache.shared.prefetch(ids) }
+    }
+
+    private func configure(for f: AVAudioFormat) throws {
+        if format == f, engine.isRunning || !items.isEmpty { return }
+        if format != f {
+            engine.stop()
+            engine.disconnectNodeOutput(node)
+            engine.disconnectNodeOutput(eq)
+            engine.connect(node, to: eq, format: f)
+            engine.connect(eq, to: engine.mainMixerNode, format: f)
+            format = f
+        }
+        engine.prepare()
+        if !engine.isRunning { try engine.start() }
+    }
+
+    private func updatePosition() {
+        guard let it = items.first, node.isPlaying, let nt = node.lastRenderTime, let pt = node.playerTime(forNodeTime: nt) else { return }
+        let rate = it.file.processingFormat.sampleRate
+        let frame = pt.sampleTime - it.nodeStart + it.startFrame
+        position = max(0, min(Double(frame) / rate, it.track.duration))
+    }
+
+    /// The engine stopped itself (route or format change): pick up where we were.
+    private func engineReset() {
+        guard !items.isEmpty else { return }
+        let was = playing
+        wantPlay = was
+        format = nil
+        start(at: position)
+    }
+
+    // MARK: - sound
+
+    private func applyEq() {
+        let dsp = eqOut?.dsp
+        let filters = eqOn && (dsp?.enabled ?? false) ? (dsp?.filters ?? []) : []
+        for (i, b) in eq.bands.enumerated() {
+            guard i < filters.count else { b.bypass = true; continue }
+            let f = filters[i]
+            switch f.kind {
+            case "low_shelf": b.filterType = .lowShelf
+            case "high_shelf": b.filterType = .highShelf
+            case "low_pass": b.filterType = .lowPass
+            case "high_pass": b.filterType = .highPass
+            default: b.filterType = .parametric
+            }
+            b.frequency = Float(min(max(f.freq, 20), 20000))
+            b.gain = Float(max(min(f.gain_db, 24), -96))
+            // Q → bandwidth in octaves
+            let q = max(f.q, 0.1)
+            b.bandwidth = Float(max(min(2 * asinh(1 / (2 * q)) / log(2), 5), 0.05))
+            b.bypass = false
+        }
+        applyGain()
+    }
+
+    /// Pre-gain against clipping + loudness matching (-14 LUFS, like the PC).
+    private func applyGain() {
+        let dsp = eqOut?.dsp
+        var g = eqOn && (dsp?.enabled ?? false) ? (dsp?.preamp_db ?? 0) : 0
+        if eqOut?.normalize ?? true, let l = items.first?.track.loudness ?? current?.loudness {
+            g += min(-14 - l, 6)
+        }
+        eq.globalGain = Float(max(min(g, 24), -96))
+    }
+
+    private func outputName() -> (String, Bool) {
+        let s = AVAudioSession.sharedInstance()
+        guard let o = s.currentRoute.outputs.first else { return ("Динамик iPhone", false) }
+        switch o.portType {
+        case .builtInSpeaker, .builtInReceiver: return ("Динамик iPhone", false)
+        case .headphones: return (o.portName == "Headphones" ? "Проводные наушники" : o.portName, true)
+        default:
+            var n = o.portName
+            if n.hasPrefix("LE_") { n.removeFirst(3) }
+            return (n, true)
+        }
+    }
+
+    /// Headphones changed: find their AutoEQ profile on the PC (remembered for offline).
+    private func routeChanged(initial: Bool = false) {
+        let (name, isHeadphones) = outputName()
+        output = name
+        let key = "eq." + name
+        if let d = UserDefaults.standard.data(forKey: key), let e = try? JSONDecoder().decode(EqOut.self, from: d) {
+            eqOut = e
+            correction = e.headphones
+            applyEq()
+        } else if !isHeadphones {
+            eqOut = nil
+            correction = nil
+            applyEq()
+        }
+        if Server.shared.demo { correction = isHeadphones ? "Apple AirPods Pro" : nil; return }
+        Task {
+            guard let e: EqOut = try? await Server.shared.get("api/eq", query: [URLQueryItem(name: "device", value: isHeadphones ? name : "Speaker")]) else { return }
+            guard output == name else { return }
+            eqOut = e
+            correction = e.headphones
+            if let d = try? JSONEncoder().encode(e) { UserDefaults.standard.set(d, forKey: key) }
+            applyEq()
+        }
+    }
+
+    // MARK: - system
+
+    private func setupSession() {
+        let s = AVAudioSession.sharedInstance()
+        try? s.setCategory(.playback, mode: .default, options: [])
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: AVAudioSession.interruptionNotification, object: s, queue: .main) { [weak self] n in
+            let type = (n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap { AVAudioSession.InterruptionType(rawValue: $0) }
+            let opts = (n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt).map { AVAudioSession.InterruptionOptions(rawValue: $0) } ?? []
+            Task { @MainActor in
+                guard let self else { return }
+                if type == .began {
+                    if self.playing { self.node.pause(); self.playing = false; self.updateNowPlaying() }
+                } else if type == .ended, opts.contains(.shouldResume), self.wantPlay {
+                    self.resume()
+                }
+            }
+        }
+        nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: s, queue: .main) { [weak self] n in
+            let reason = (n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
+            Task { @MainActor in
+                guard let self else { return }
+                // headphones pulled out: stop, like every player does
+                if reason == .oldDeviceUnavailable, self.playing { self.pause() }
+                self.routeChanged()
+            }
+        }
+    }
+
+    private func activate() {
+        try? AVAudioSession.sharedInstance().setActive(true)
+    }
+
+    private func setupRemote() {
+        let c = MPRemoteCommandCenter.shared()
+        c.playCommand.addTarget { [weak self] _ in Task { @MainActor in self?.resume() }; return .success }
+        c.pauseCommand.addTarget { [weak self] _ in Task { @MainActor in self?.pause() }; return .success }
+        c.togglePlayPauseCommand.addTarget { [weak self] _ in Task { @MainActor in self?.toggle() }; return .success }
+        c.nextTrackCommand.addTarget { [weak self] _ in Task { @MainActor in self?.next() }; return .success }
+        c.previousTrackCommand.addTarget { [weak self] _ in Task { @MainActor in self?.previous() }; return .success }
+        c.changePlaybackPositionCommand.addTarget { [weak self] e in
+            guard let e = e as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            Task { @MainActor in self?.seek(to: e.positionTime) }
+            return .success
+        }
+    }
+
+    private var artworkFor: Int64?
+    private var artwork: MPMediaItemArtwork?
+
+    private func updateNowPlaying() {
+        guard let t = current else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: t.title,
+            MPMediaItemPropertyArtist: t.artist,
+            MPMediaItemPropertyAlbumTitle: t.album,
+            MPMediaItemPropertyPlaybackDuration: t.duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: position,
+            MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0,
+        ]
+        if artworkFor == t.id, let a = artwork { info[MPMediaItemPropertyArtwork] = a }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        if artworkFor != t.id {
+            artworkFor = t.id
+            artwork = nil
+            Task {
+                guard let img = await Covers.shared.image(.track(t.id)), current?.id == t.id else { return }
+                let a = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+                artwork = a
+                var i = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+                i[MPMediaItemPropertyArtwork] = a
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = i
+            }
+        }
+    }
+
+    // MARK: - demo (simulator screenshots)
+
+    func demo(_ tracks: [Track], index i: Int, at t: Double) {
+        queue = tracks
+        ordered = tracks
+        index = i
+        position = t
+        playing = true
+        context = "Любимые треки"
+        output = "AirPods Pro"
+        correction = "Apple AirPods Pro"
+    }
+}

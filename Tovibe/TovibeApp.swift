@@ -1,0 +1,124 @@
+import SwiftUI
+
+@main
+struct TovibeApp: App {
+    @StateObject private var server = Server.shared
+    @StateObject private var store = Store.shared
+    @StateObject private var player = Player.shared
+    @AppStorage("accent") private var accentKey = "violet"
+    @Environment(\.scenePhase) private var phase
+
+    init() {
+        let tab = UITabBarAppearance()
+        tab.configureWithDefaultBackground()
+        tab.backgroundEffect = UIBlurEffect(style: .systemChromeMaterialDark)
+        tab.backgroundColor = UIColor.black.withAlphaComponent(0.72)
+        UITabBar.appearance().standardAppearance = tab
+        UITabBar.appearance().scrollEdgeAppearance = tab
+        let nav = UINavigationBarAppearance()
+        nav.configureWithTransparentBackground()
+        nav.largeTitleTextAttributes = [.foregroundColor: UIColor.white]
+        nav.titleTextAttributes = [.foregroundColor: UIColor.white]
+        UINavigationBar.appearance().standardAppearance = {
+            let a = UINavigationBarAppearance()
+            a.configureWithDefaultBackground()
+            a.backgroundEffect = UIBlurEffect(style: .systemChromeMaterialDark)
+            a.titleTextAttributes = [.foregroundColor: UIColor.white]
+            return a
+        }()
+        UINavigationBar.appearance().scrollEdgeAppearance = nav
+        URLCache.shared = URLCache(memoryCapacity: 32 << 20, diskCapacity: 128 << 20)
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .environmentObject(server)
+                .environmentObject(store)
+                .environmentObject(player)
+                .environment(\.accent, Palette.accent(accentKey))
+                .tint(Palette.accent(accentKey))
+                .preferredColorScheme(.dark)
+                .onOpenURL { url in
+                    if let p = Pairing.parse(url.absoluteString) {
+                        server.pairing = p
+                        Task { await server.connect(); await store.refresh() }
+                    }
+                }
+        }
+        .onChange(of: phase) { p in
+            if p == .active, server.pairing != nil {
+                Task {
+                    await server.connect()
+                    await store.refresh()
+                }
+            }
+        }
+    }
+}
+
+struct RootView: View {
+    @EnvironmentObject var server: Server
+    @EnvironmentObject var store: Store
+    @EnvironmentObject var player: Player
+
+    var body: some View {
+        Group {
+            if server.pairing == nil {
+                PairView()
+            } else {
+                MainView()
+            }
+        }
+        .background(Palette.bg.ignoresSafeArea())
+        .onAppear {
+            if server.demo { Demo.prepare() }
+        }
+    }
+}
+
+struct MainView: View {
+    @EnvironmentObject var player: Player
+    @EnvironmentObject var store: Store
+    @EnvironmentObject var server: Server
+    @State private var tab = Demo.screen == "search" ? 1 : (["library", "playlist"].contains(Demo.screen) ? 2 : 0)
+    @State private var showNow = Demo.screen == "now"
+
+    var body: some View {
+        TabView(selection: $tab) {
+            NavigationStack { HomeView() }
+                .tabItem { Label("Главная", systemImage: "house.fill") }
+                .tag(0)
+            NavigationStack { SearchView() }
+                .tabItem { Label("Поиск", systemImage: "magnifyingglass") }
+                .tag(1)
+            NavigationStack { LibraryView() }
+                .tabItem { Label("Медиатека", systemImage: "square.stack.fill") }
+                .tag(2)
+        }
+        .overlay(alignment: .bottom) {
+            if player.current != nil {
+                MiniPlayer { showNow = true }
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 53)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .fullScreenCover(isPresented: $showNow) {
+            NowPlayingView()
+        }
+        .task {
+            if !server.demo {
+                await server.connect()
+                await store.refresh()
+            }
+        }
+    }
+}
+
+/// Room at the bottom of scrolling screens for the mini player.
+extension View {
+    func miniPlayerInset() -> some View {
+        safeAreaInset(edge: .bottom) { Color.clear.frame(height: 72) }
+    }
+}
